@@ -16,6 +16,10 @@
 
 use std::cmp;
 use std::ops::{Deref, DerefMut};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
 use crate::eraftpb::{
     ConfChange, ConfChangeV2, ConfState, Entry, EntryType, HardState, Message, MessageType,
@@ -41,6 +45,58 @@ use crate::quorum::VoteResult;
 use crate::util;
 use crate::util::NO_LIMIT;
 use crate::{confchange, Progress, ProgressState, ProgressTracker};
+
+#[derive(Default)]
+struct TsoLease {
+    // Never reuse a generation, even if two campaigns target the same term.
+    generation: u64,
+    pending_campaign: Option<PendingCampaign>,
+    transfer: Option<TransferPreparation>,
+    election_ts: u64,
+    pending_bound: u64,
+    acks: crate::HashSet<u64>,
+    active: Arc<AtomicU64>,
+}
+
+struct PendingCampaign {
+    kind: &'static [u8],
+    allocation: Allocation,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Allocation {
+    Needed,
+    InFlight,
+    RetryOnTick,
+}
+
+// The old leader accepts writes while preparing the timestamp and catching up. Only the final
+// TimeoutNow authorizes the transferee to campaign.
+#[derive(Clone, Copy)]
+enum TransferPreparation {
+    Allocating(Allocation),
+    Checking(u64),
+    Accepted { ts: u64, catch_up_index: u64 },
+}
+
+impl TsoLease {
+    fn allocation(&mut self) -> Option<&mut Allocation> {
+        match &mut self.transfer {
+            Some(TransferPreparation::Allocating(a)) => Some(a),
+            Some(_) => None,
+            None => self.pending_campaign.as_mut().map(|p| &mut p.allocation),
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.pending_campaign = None;
+        self.transfer = None;
+        self.election_ts = 0;
+        self.pending_bound = 0;
+        self.acks.clear();
+        self.active.store(0, Ordering::Release);
+    }
+}
 
 // CAMPAIGN_PRE_ELECTION represents the first phase of a normal election when
 // Config.pre_vote is true.
@@ -161,6 +217,10 @@ pub struct RaftCore<T: Storage> {
 
     /// Which peer this raft is voting for.
     pub vote: u64,
+
+    // Keep the durable promise even when the feature is switched off.
+    lease_bound: u64,
+    tso_lease: Option<Box<TsoLease>>,
 
     /// The ID of this node.
     pub id: u64,
@@ -339,6 +399,8 @@ impl<T: Storage> Raft<T> {
                 pending_request_snapshot: INVALID_INDEX,
                 state: StateRole::Follower,
                 promotable: false,
+                lease_bound: 0,
+                tso_lease: c.enable_tso_lease.then(Box::default),
                 check_quorum: c.check_quorum,
                 pre_vote: c.pre_vote,
                 read_only: ReadOnly::new(c.read_only_option),
@@ -458,6 +520,7 @@ impl<T: Storage> Raft<T> {
         let mut hs = HardState::default();
         hs.term = self.term;
         hs.vote = self.vote;
+        hs.lease_bound = self.lease_bound;
         hs.commit = self.raft_log.committed;
         hs
     }
@@ -700,7 +763,11 @@ impl<T: Storage> RaftCore<T> {
             }
             fatal!(self.logger, "unexpected error: {:?}", e);
         }
-        let snapshot = snapshot_r.unwrap();
+        let mut snapshot = snapshot_r.unwrap();
+        if self.tso_lease.is_some() {
+            let floor = self.lease_bound.max(snapshot.get_metadata().lease_bound);
+            snapshot.mut_metadata().lease_bound = floor;
+        }
         if snapshot.get_metadata().index == 0 {
             fatal!(self.logger, "need non-empty snapshot");
         }
@@ -868,6 +935,14 @@ impl<T: Storage> RaftCore<T> {
         let mut m = Message::default();
         m.to = to;
         m.set_msg_type(MessageType::MsgHeartbeat);
+        if let Some(lease) = &self.tso_lease {
+            m.lease_bound = lease.pending_bound;
+            if self.lead_transferee == Some(to) {
+                if let Some(TransferPreparation::Checking(ts)) = lease.transfer {
+                    m.election_ts = ts;
+                }
+            }
+        }
         let commit = cmp::min(pr.matched, self.raft_log.committed);
         m.commit = commit;
         if let Some(context) = ctx {
@@ -1006,6 +1081,7 @@ impl<T: Storage> Raft<T> {
 
     /// Resets the current node to a given term.
     pub fn reset(&mut self, term: u64) {
+        self.invalidate_tso_lease();
         if self.term != term {
             self.term = term;
             self.vote = INVALID_ID;
@@ -1101,6 +1177,7 @@ impl<T: Storage> Raft<T> {
     ///
     /// Returns true to indicate that there will probably be some readiness need to be handled.
     pub fn tick_election(&mut self) -> bool {
+        self.retry_election_allocation();
         self.election_elapsed += 1;
         if !self.pass_election_timeout() || !self.promotable {
             return false;
@@ -1112,9 +1189,18 @@ impl<T: Storage> Raft<T> {
         true
     }
 
+    fn retry_election_allocation(&mut self) {
+        if let Some(a) = self.r.tso_lease.as_mut().and_then(|l| l.allocation()) {
+            if *a == Allocation::RetryOnTick {
+                *a = Allocation::Needed;
+            }
+        }
+    }
+
     // tick_heartbeat is run by leaders to send a MsgBeat after self.heartbeat_timeout.
     // Returns true to indicate that there will probably be some readiness need to be handled.
     fn tick_heartbeat(&mut self) -> bool {
+        self.retry_election_allocation();
         self.heartbeat_elapsed += 1;
         self.election_elapsed += 1;
 
@@ -1231,6 +1317,11 @@ impl<T: Storage> Raft<T> {
             "invalid transition [follower -> leader]"
         );
         let term = self.term;
+        // Preserve the winning election timestamp for a later configuration or
+        // range change, including a split before the first renewal.
+        if let Some(lease) = &self.r.tso_lease {
+            self.r.lease_bound = self.r.lease_bound.max(lease.election_ts);
+        }
         self.reset(term);
         self.leader_id = self.id;
         self.state = StateRole::Leader;
@@ -1281,6 +1372,72 @@ impl<T: Storage> Raft<T> {
     // If prevote is enabled, this is handled as well.
     #[doc(hidden)]
     pub fn campaign(&mut self, campaign_type: &'static [u8]) {
+        if let Some(lease) = &mut self.r.tso_lease {
+            // A forced campaign needs the final handoff from the current leader.
+            if campaign_type == CAMPAIGN_TRANSFER {
+                return;
+            }
+            if lease.pending_campaign.is_none() {
+                lease.generation += 1;
+                lease.pending_campaign = Some(PendingCampaign {
+                    kind: campaign_type,
+                    allocation: Allocation::Needed,
+                });
+            }
+            return;
+        }
+        self.start_campaign(campaign_type, 0);
+    }
+
+    /// Dispatch one PD allocation for an election or a leader preparing a transfer.
+    pub fn take_campaign_request(&mut self) -> Option<u64> {
+        let lease = self.r.tso_lease.as_mut()?;
+        let allocation = lease.allocation()?;
+        if *allocation != Allocation::Needed {
+            return None;
+        }
+        *allocation = Allocation::InFlight;
+        Some(lease.generation)
+    }
+
+    /// Consume the PD result only for the still-current election or transfer.
+    /// An insufficient timestamp retries on a Raft tick.
+    pub fn resume_campaign(&mut self, generation: u64, election_ts: u64) {
+        let Some(lease) = &mut self.r.tso_lease else {
+            return;
+        };
+        if lease.generation != generation {
+            return;
+        }
+        let Some(allocation) = lease.allocation() else {
+            return;
+        };
+        if *allocation != Allocation::InFlight {
+            return;
+        }
+        if election_ts <= self.r.lease_bound {
+            *allocation = Allocation::RetryOnTick;
+            return;
+        }
+        if lease.transfer.is_some() {
+            lease.transfer = Some(TransferPreparation::Checking(election_ts));
+            let target = self.r.lead_transferee.unwrap();
+            self.r
+                .send_heartbeat(target, self.prs.get(target).unwrap(), None, &mut self.msgs);
+            return;
+        }
+        let kind = lease.pending_campaign.take().unwrap().kind;
+        if !self.promotable {
+            return;
+        }
+        // Entries may have committed while the allocation was in flight.
+        if self.has_unapplied_campaign_conf() {
+            return;
+        }
+        self.start_campaign(kind, election_ts);
+    }
+
+    fn start_campaign(&mut self, campaign_type: &'static [u8], election_ts: u64) {
         let (vote_msg, term) = if campaign_type == CAMPAIGN_PRE_ELECTION {
             self.become_pre_candidate();
             // Pre-vote RPCs are sent for next term before we've incremented self.term.
@@ -1290,6 +1447,9 @@ impl<T: Storage> Raft<T> {
             (MessageType::MsgRequestVote, self.term)
         };
         let self_id = self.id;
+        if let Some(lease) = &mut self.r.tso_lease {
+            lease.election_ts = election_ts;
+        }
         if VoteResult::Won == self.poll(self_id, vote_msg, true) {
             // We won the election after voting for ourselves (which must mean that
             // this is a single-node cluster).
@@ -1314,6 +1474,7 @@ impl<T: Storage> Raft<T> {
             voter_cnt += 1;
             let mut m = new_message(id, vote_msg, None);
             m.term = term;
+            m.election_ts = election_ts;
             m.index = self.raft_log.last_index();
             m.log_term = self.raft_log.last_term();
             m.commit = commit;
@@ -1480,8 +1641,16 @@ impl<T: Storage> Raft<T> {
         #[cfg(feature = "failpoints")]
         fail_point!("before_step");
 
+        if matches!(
+            m.get_msg_type(),
+            MessageType::MsgHeartbeat | MessageType::MsgAppend | MessageType::MsgSnapshot
+        ) {
+            if let Some(lease) = &mut self.r.tso_lease {
+                lease.pending_campaign = None;
+            }
+        }
         match m.get_msg_type() {
-            MessageType::MsgHup => self.hup(false),
+            MessageType::MsgHup => self.hup(None),
             MessageType::MsgRequestVote | MessageType::MsgRequestPreVote => {
                 // We can vote if this is a repeat of a vote we've already cast...
                 let can_vote = (self.vote == m.from) ||
@@ -1490,7 +1659,13 @@ impl<T: Storage> Raft<T> {
                     // ...or this is a PreVote for a future term...
                     (m.get_msg_type() == MessageType::MsgRequestPreVote && m.term > self.term);
                 // ...and we believe the candidate is up to date.
+                let valid_ts = if self.r.tso_lease.is_some() {
+                    self.promotable && m.election_ts > self.lease_bound
+                } else {
+                    m.election_ts == 0
+                };
                 if can_vote
+                    && valid_ts
                     && self.raft_log.is_up_to_date(m.index, m.log_term)
                     && (m.index > self.raft_log.last_index() || self.priority <= get_priority(&m))
                 {
@@ -1506,6 +1681,7 @@ impl<T: Storage> Raft<T> {
                     self.log_vote_approve(&m);
                     let mut to_send =
                         new_message(m.from, vote_resp_msg_type(m.get_msg_type()), None);
+                    to_send.election_ts = m.election_ts;
                     to_send.reject = false;
                     to_send.term = m.term;
                     self.r.send(to_send, &mut self.msgs);
@@ -1518,6 +1694,7 @@ impl<T: Storage> Raft<T> {
                     self.log_vote_reject(&m);
                     let mut to_send =
                         new_message(m.from, vote_resp_msg_type(m.get_msg_type()), None);
+                    to_send.election_ts = m.election_ts;
                     to_send.reject = true;
                     to_send.term = self.term;
                     let (commit, commit_term) = self.raft_log.commit_info();
@@ -1536,15 +1713,7 @@ impl<T: Storage> Raft<T> {
         Ok(())
     }
 
-    fn hup(&mut self, transfer_leader: bool) {
-        if self.state == StateRole::Leader {
-            debug!(
-                self.logger,
-                "ignoring MsgHup because already leader";
-            );
-            return;
-        }
-
+    fn has_unapplied_campaign_conf(&self) -> bool {
         // Scan all unapplied committed entries to find a config change.
         // Paginate the scan, to avoid a potentially unlimited memory spike.
         //
@@ -1558,7 +1727,19 @@ impl<T: Storage> Raft<T> {
         };
         let high = self.raft_log.committed + 1;
         let ctx = GetEntriesContext(GetEntriesFor::TransferLeader);
-        if self.has_unapplied_conf_changes(low, high, ctx) {
+        self.has_unapplied_conf_changes(low, high, ctx)
+    }
+
+    fn hup(&mut self, transfer_ts: Option<u64>) {
+        if self.state == StateRole::Leader {
+            debug!(
+                self.logger,
+                "ignoring MsgHup because already leader";
+            );
+            return;
+        }
+
+        if self.has_unapplied_campaign_conf() {
             warn!(
                 self.logger,
                 "cannot campaign at term {} since there are still pending configuration changes to apply", self.term
@@ -1571,8 +1752,8 @@ impl<T: Storage> Raft<T> {
             "starting a new election";
             "term" => self.term,
         );
-        if transfer_leader {
-            self.campaign(CAMPAIGN_TRANSFER);
+        if let Some(ts) = transfer_ts {
+            self.start_campaign(CAMPAIGN_TRANSFER, ts);
         } else if self.pre_vote {
             self.campaign(CAMPAIGN_PRE_ELECTION);
         } else {
@@ -1853,11 +2034,6 @@ impl<T: Storage> Raft<T> {
             let last_index = self.r.raft_log.last_index();
             let pr = self.prs.get_mut(m.from).unwrap();
             if pr.matched == last_index {
-                info!(
-                    self.logger,
-                    "sent MsgTimeoutNow to {from} after received MsgAppResp",
-                    from = m.from;
-                );
                 self.send_timeout_now(m.from);
             }
         }
@@ -1904,6 +2080,30 @@ impl<T: Storage> Raft<T> {
             if let Some(m) = self.handle_ready_read_index(rs.req, rs.index) {
                 self.r.send(m, &mut self.msgs);
             }
+        }
+    }
+
+    fn handle_transfer_probe_response(&mut self, m: &Message) {
+        if self.lead_transferee != Some(m.from) || m.term != self.term {
+            return;
+        }
+        let Some(lease) = &mut self.r.tso_lease else {
+            return;
+        };
+        if !matches!(lease.transfer, Some(TransferPreparation::Checking(ts)) if ts == m.election_ts)
+        {
+            return;
+        }
+        if m.reject {
+            lease.transfer = Some(TransferPreparation::Allocating(Allocation::RetryOnTick));
+        } else {
+            // Fix a prefix while proposals remain open. Once matched, drain
+            // the remaining tail without chasing a moving last index forever.
+            lease.transfer = Some(TransferPreparation::Accepted {
+                ts: m.election_ts,
+                catch_up_index: self.r.raft_log.last_index(),
+            });
+            self.send_timeout_now(m.from);
         }
     }
 
@@ -1964,14 +2164,13 @@ impl<T: Storage> Raft<T> {
         // so reset r.electionElapsed.
         self.election_elapsed = 0;
         self.lead_transferee = Some(lead_transferee);
+        if let Some(lease) = &mut self.r.tso_lease {
+            lease.generation += 1;
+            lease.transfer = Some(TransferPreparation::Allocating(Allocation::Needed));
+        }
         let pr = self.prs.get_mut(from).unwrap();
         if pr.matched == self.r.raft_log.last_index() {
             self.send_timeout_now(lead_transferee);
-            info!(
-                self.logger,
-                "sends MsgTimeoutNow to {lead_transferee} immediately as {lead_transferee} already has up-to-date log",
-                lead_transferee = lead_transferee;
-            );
         } else {
             self.r.send_append(lead_transferee, pr, &mut self.msgs);
         }
@@ -2070,7 +2269,7 @@ impl<T: Storage> Raft<T> {
                     // drop any new proposals.
                     return Err(Error::ProposalDropped);
                 }
-                if self.lead_transferee.is_some() {
+                if self.proposals_paused_for_transfer() {
                     debug!(
                         self.logger,
                         "[term {term}] transfer leadership to {lead_transferee} is in progress; dropping \
@@ -2190,7 +2389,13 @@ impl<T: Storage> Raft<T> {
                 self.handle_append_response(&m);
             }
             MessageType::MsgHeartbeatResponse => {
+                if m.from != self.id && m.term == self.term {
+                    self.ack_tso_bound(m.from, m.lease_bound);
+                }
                 self.handle_heartbeat_response(&m);
+                if m.election_ts != 0 {
+                    self.handle_transfer_probe_response(&m);
+                }
             }
             MessageType::MsgSnapStatus => {
                 self.handle_snapshot_status(&m);
@@ -2269,7 +2474,16 @@ impl<T: Storage> Raft<T> {
         match res {
             VoteResult::Won => {
                 if self.state == StateRole::PreCandidate {
-                    self.campaign(CAMPAIGN_ELECTION);
+                    let ts = self
+                        .r
+                        .tso_lease
+                        .as_ref()
+                        .map_or(0, |lease| lease.election_ts);
+                    if self.r.tso_lease.is_some() && ts <= self.lease_bound {
+                        self.campaign(CAMPAIGN_PRE_ELECTION);
+                    } else {
+                        self.start_campaign(CAMPAIGN_ELECTION, ts);
+                    }
                 } else {
                     self.become_leader();
                     self.bcast_append();
@@ -2325,6 +2539,13 @@ impl<T: Storage> Raft<T> {
                     return Ok(());
                 }
 
+                if let Some(lease) = &self.r.tso_lease {
+                    if lease.election_ts == 0 || lease.election_ts != m.election_ts {
+                        return Ok(());
+                    }
+                } else if m.election_ts != 0 {
+                    return Ok(());
+                }
                 self.poll(m.from, m.get_msg_type(), !m.reject);
                 self.maybe_commit_by_vote(&m);
             }
@@ -2407,7 +2628,16 @@ impl<T: Storage> Raft<T> {
                     // Leadership transfers never use pre-vote even if self.pre_vote is true; we
                     // know we are not recovering from a partition so there is no need for the
                     // extra round trip.
-                    self.hup(true);
+                    if self.tso_lease_enabled() {
+                        if m.from == self.leader_id
+                            && m.term == self.term
+                            && m.election_ts > self.lease_bound
+                        {
+                            self.hup(Some(m.election_ts));
+                        }
+                    } else if m.election_ts == 0 {
+                        self.hup(Some(0));
+                    }
                 } else {
                     info!(
                         self.logger,
@@ -2569,6 +2799,22 @@ impl<T: Storage> Raft<T> {
         to_send.set_msg_type(MessageType::MsgHeartbeatResponse);
         to_send.to = m.from;
         to_send.context = m.take_context();
+        if self.r.tso_lease.is_some()
+            && self.promotable
+            && self.raft_log.last_index() > 0
+            && m.lease_bound > 0
+        {
+            self.r.lease_bound = self.lease_bound.max(m.lease_bound);
+            // RawNode exposes this response only after persistence.
+            to_send.lease_bound = m.lease_bound;
+        }
+        // Echoing a usable timestamp only reports readiness. A delayed heartbeat,
+        // response or PD callback cannot start an election on this follower.
+        if self.tso_lease_enabled() && self.promotable && m.election_ts != 0 {
+            to_send.election_ts = m.election_ts;
+            to_send.reject =
+                m.election_ts <= self.lease_bound || self.has_unapplied_campaign_conf();
+        }
         to_send.commit = self.raft_log.committed;
         self.r.send(to_send, &mut self.msgs);
     }
@@ -2644,6 +2890,12 @@ impl<T: Storage> Raft<T> {
             return false;
         }
 
+        // The snapshot floor and an already accepted local promise both
+        // constrain voting, including when matching logs can fast-forward.
+        if self.r.tso_lease.is_some() {
+            self.r.lease_bound = self.lease_bound.max(meta.lease_bound);
+        }
+
         // Now go ahead and actually restore.
 
         if self.pending_request_snapshot == INVALID_INDEX
@@ -2712,6 +2964,7 @@ impl<T: Storage> Raft<T> {
     /// Updates the in-memory state and, when necessary, carries out additional actions
     /// such as reacting to the removal of nodes or changed quorum requirements.
     pub fn post_conf_change(&mut self) -> ConfState {
+        self.invalidate_tso_lease();
         info!(self.logger, "switched to configuration"; "config" => ?self.prs.conf());
         // TODO: instead of creating a conf state, validating conf state inside
         // progress tracker is better.
@@ -2841,6 +3094,7 @@ impl<T: Storage> Raft<T> {
         self.raft_log.committed = hs.commit;
         self.term = hs.term;
         self.vote = hs.vote;
+        self.lease_bound = hs.lease_bound;
     }
 
     /// `pass_election_timeout` returns true iff `election_elapsed` is greater
@@ -2875,15 +3129,123 @@ impl<T: Storage> Raft<T> {
         self.mut_prs().quorum_recently_active(self_id)
     }
 
+    /// Drop volatile read authority and in-flight campaigns on a Region change.
+    pub fn invalidate_tso_lease(&mut self) {
+        if let Some(lease) = &mut self.r.tso_lease {
+            lease.invalidate();
+            self.r.lead_transferee = None;
+        }
+    }
+
+    /// Install a lower bound already backed by the state machine's apply state.
+    /// A peer may have accepted a newer heartbeat before applying this entry.
+    pub fn inherit_tso_lease_floor(&mut self, floor: u64) {
+        if self.r.tso_lease.is_some() {
+            self.r.lease_bound = self.r.lease_bound.max(floor);
+        }
+    }
+
+    /// Highest election/renewal promise, including rounds not yet active.
+    pub fn tso_lease_floor(&self) -> u64 {
+        if self.tso_lease_enabled() {
+            self.r.lease_bound
+        } else {
+            0
+        }
+    }
+
+    /// Whether elections use PD timestamp fencing.
+    pub fn tso_lease_enabled(&self) -> bool {
+        self.r.tso_lease.is_some()
+    }
+
+    /// Shared upper bound, zero until the leader and a voter quorum have persisted.
+    pub fn tso_read_bound(&self) -> Option<Arc<AtomicU64>> {
+        self.r.tso_lease.as_ref().map(|l| l.active.clone())
+    }
+
+    /// Start one renewal. Strictly increasing bounds identify rounds even if
+    /// the voter set or Region epoch changes without an election.
+    pub fn renew_tso_lease(&mut self, bound: u64) -> bool {
+        if self.state != StateRole::Leader
+            || self.lead_transferee.is_some()
+            || bound <= self.lease_bound
+        {
+            return false;
+        }
+        let Some(lease) = &mut self.r.tso_lease else {
+            return false;
+        };
+        if lease.pending_bound != 0 {
+            return false;
+        }
+        lease.pending_bound = bound;
+        self.r.lease_bound = bound;
+        self.bcast_heartbeat();
+        true
+    }
+
+    pub(crate) fn ack_tso_bound(&mut self, id: u64, bound: u64) {
+        if bound == 0 {
+            return;
+        }
+        let Some(lease) = &mut self.r.tso_lease else {
+            return;
+        };
+        if bound == lease.pending_bound {
+            lease.acks.insert(id);
+            if lease.acks.contains(&self.r.id) && self.prs.has_quorum(&lease.acks) {
+                lease.active.store(bound, Ordering::Release);
+                lease.pending_bound = 0;
+                lease.acks.clear();
+            }
+        }
+    }
+
     /// Issues a message to timeout immediately.
     pub fn send_timeout_now(&mut self, to: u64) {
-        let msg = new_message(to, MessageType::MsgTimeoutNow, None);
+        let mut msg = new_message(to, MessageType::MsgTimeoutNow, None);
+        if let Some(lease) = &self.r.tso_lease {
+            let Some(TransferPreparation::Accepted { ts, .. }) = lease.transfer else {
+                return;
+            };
+            if self.lead_transferee != Some(to)
+                || ts <= self.lease_bound
+                || self.has_pending_conf()
+                || self
+                    .prs
+                    .get(to)
+                    .is_none_or(|pr| pr.matched != self.raft_log.last_index())
+            {
+                return;
+            }
+            msg.election_ts = ts;
+            // Dispatch is the irrevocable handoff. No TimeoutNow has been sent
+            // on any cancellable path. If lost, ordinary election recovers.
+            self.become_follower(self.term, INVALID_ID);
+        }
+        info!(self.logger, "sending MsgTimeoutNow"; "to" => to, "term" => self.term);
         self.r.send(msg, &mut self.msgs);
+    }
+
+    /// Whether transfer is blocking normal proposals on this leader.
+    pub fn proposals_paused_for_transfer(&self) -> bool {
+        let Some(to) = self.lead_transferee else {
+            return false;
+        };
+        let Some(lease) = &self.r.tso_lease else {
+            return true;
+        };
+        matches!(lease.transfer, Some(TransferPreparation::Accepted { catch_up_index, .. })
+            if self.prs.get(to).is_some_and(|pr| pr.matched >= catch_up_index))
     }
 
     /// Stops the transfer of a leader.
     pub fn abort_leader_transfer(&mut self) {
         self.lead_transferee = None;
+        if let Some(lease) = &mut self.r.tso_lease {
+            lease.transfer = None;
+        }
     }
 
     fn send_request_snapshot(&mut self) {
