@@ -350,7 +350,8 @@ impl<T: Storage> RawNode<T> {
         self.raft.tick()
     }
 
-    /// Campaign causes this RawNode to transition to candidate state.
+    /// Starts an election. With TSO leases enabled, the campaign waits for
+    /// the application to supply a timestamp via [`Raft::resume_campaign`].
     pub fn campaign(&mut self) -> Result<()> {
         let mut m = Message::default();
         m.set_msg_type(MessageType::MsgHup);
@@ -1098,7 +1099,8 @@ mod tso_lease_tests {
 
     #[test]
     fn tso_inherited_floor_gates_first_election_and_preserves_newer_promises() {
-        let mut n = node(1, &[1], 0);
+        let mut n = node(1, &[1, 2], 0);
+        let mut voter = node(2, &[1, 2], 0);
         n.raft.inherit_tso_lease_floor(120);
         n.campaign().unwrap();
         let generation = n.raft.take_campaign_request().unwrap();
@@ -1107,10 +1109,19 @@ mod tso_lease_tests {
         n.tick();
         let generation = n.raft.take_campaign_request().unwrap();
         n.raft.resume_campaign(generation, 121);
-        assert_eq!(n.raft.tso_lease_floor(), 121);
+        let mut grants = deliver(&mut n, &mut voter, |m| {
+            m.get_msg_type() == MessageType::MsgRequestVoteResponse
+        });
+        n.raft.inherit_tso_lease_floor(121);
+        n.step(grants.pop().unwrap()).unwrap();
+        assert_eq!(n.raft.state, StateRole::Follower);
+        let generation = n.raft.take_campaign_request().unwrap();
+        n.raft.resume_campaign(generation, 122);
+        deliver(&mut n, &mut voter, |_| false);
+        assert_eq!(n.raft.state, StateRole::Leader);
         // The winning election itself is inherited even before a renewal.
         n.raft.inherit_tso_lease_floor(100);
-        assert_eq!(n.raft.tso_lease_floor(), 121);
+        assert_eq!(n.raft.tso_lease_floor(), 122);
         assert!(n.raft.renew_tso_lease(150));
         n.raft.invalidate_tso_lease();
         assert_eq!(n.raft.tso_lease_floor(), 150);
@@ -1170,13 +1181,15 @@ mod tso_lease_tests {
             assert!(!response.reject);
             let mut stale = response.clone();
             stale.election_ts -= 1;
+            let role = leader.raft.state;
             leader.step(stale).unwrap();
-            assert_ne!(leader.raft.state, StateRole::Leader);
+            assert_eq!(leader.raft.state, role);
             leader.step(response).unwrap();
         }
         assert_eq!(leader.raft.state, StateRole::Leader);
         persist(&mut leader);
         assert!(leader.raft.renew_tso_lease(100));
+        leader.raft.inherit_tso_lease_floor(150);
         let active = leader.raft.tso_read_bound().unwrap();
         let mut rd = leader.ready();
         assert!(rd.must_sync());

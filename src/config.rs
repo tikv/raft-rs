@@ -68,6 +68,10 @@ pub struct Config {
     pub pre_vote: bool,
 
     /// Obtain a TSO before campaigning and persist accepted read bounds.
+    /// All voters must enable this mode together and use `ReadOnlyOption::Safe`.
+    /// The application must drive TSO allocation through
+    /// [`Raft::take_campaign_request`](crate::Raft::take_campaign_request) and
+    /// [`Raft::resume_campaign`](crate::Raft::resume_campaign).
     pub enable_tso_lease: bool,
 
     /// The range of election timeout. In some cases, we hope some nodes has less possibility

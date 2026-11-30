@@ -1077,6 +1077,15 @@ impl<T: Storage> Raft<T> {
             self.pending_conf_index = self.raft_log.last_index();
             info!(self.logger, "initiating automatic transition out of joint configuration"; "config" => ?self.prs.conf());
         }
+        // The transferee may already match the tail when local apply clears the guard.
+        if old_applied < self.pending_conf_index
+            && applied >= self.pending_conf_index
+            && self.tso_lease_enabled()
+        {
+            if let Some(to) = self.lead_transferee {
+                self.send_timeout_now(to);
+            }
+        }
     }
 
     /// Resets the current node to a given term.
@@ -2479,11 +2488,7 @@ impl<T: Storage> Raft<T> {
                         .tso_lease
                         .as_ref()
                         .map_or(0, |lease| lease.election_ts);
-                    if self.r.tso_lease.is_some() && ts <= self.lease_bound {
-                        self.campaign(CAMPAIGN_PRE_ELECTION);
-                    } else {
-                        self.start_campaign(CAMPAIGN_ELECTION, ts);
-                    }
+                    self.start_campaign(CAMPAIGN_ELECTION, ts);
                 } else {
                     self.become_leader();
                     self.bcast_append();
@@ -3140,8 +3145,23 @@ impl<T: Storage> Raft<T> {
     /// Install a lower bound already backed by the state machine's apply state.
     /// A peer may have accepted a newer heartbeat before applying this entry.
     pub fn inherit_tso_lease_floor(&mut self, floor: u64) {
-        if self.r.tso_lease.is_some() {
-            self.r.lease_bound = self.r.lease_bound.max(floor);
+        let Some(lease) = &mut self.r.tso_lease else {
+            return;
+        };
+        if floor <= self.r.lease_bound {
+            return;
+        }
+        self.r.lease_bound = floor;
+        if lease.election_ts != 0 && lease.election_ts <= floor {
+            // Discard outstanding votes and restart as an ordinary election.
+            self.become_follower(self.term, INVALID_ID);
+            self.hup(None);
+        } else if matches!(lease.transfer,
+            Some(TransferPreparation::Checking(ts) | TransferPreparation::Accepted { ts, .. })
+                if ts <= floor)
+        {
+            // Reopen proposals while the leader obtains a usable handoff timestamp.
+            lease.transfer = Some(TransferPreparation::Allocating(Allocation::Needed));
         }
     }
 
@@ -3160,6 +3180,8 @@ impl<T: Storage> Raft<T> {
     }
 
     /// Shared upper bound, zero until the leader and a voter quorum have persisted.
+    /// Before using this bound for a local read, the caller must also have
+    /// applied an entry from the leader's current term to its state machine.
     pub fn tso_read_bound(&self) -> Option<Arc<AtomicU64>> {
         self.r.tso_lease.as_ref().map(|l| l.active.clone())
     }
@@ -3168,6 +3190,7 @@ impl<T: Storage> Raft<T> {
     /// the voter set or Region epoch changes without an election.
     pub fn renew_tso_lease(&mut self, bound: u64) -> bool {
         if self.state != StateRole::Leader
+            || !self.promotable
             || self.lead_transferee.is_some()
             || bound <= self.lease_bound
         {
@@ -3186,16 +3209,15 @@ impl<T: Storage> Raft<T> {
     }
 
     pub(crate) fn ack_tso_bound(&mut self, id: u64, bound: u64) {
-        if bound == 0 {
-            return;
-        }
         let Some(lease) = &mut self.r.tso_lease else {
             return;
         };
-        if bound == lease.pending_bound {
+        let pending = lease.pending_bound;
+        // Local persistence covers earlier bounds. Remote echoes identify an exact round.
+        if pending != 0 && (bound == pending || (id == self.r.id && bound > pending)) {
             lease.acks.insert(id);
             if lease.acks.contains(&self.r.id) && self.prs.has_quorum(&lease.acks) {
-                lease.active.store(bound, Ordering::Release);
+                lease.active.store(pending, Ordering::Release);
                 lease.pending_bound = 0;
                 lease.acks.clear();
             }
