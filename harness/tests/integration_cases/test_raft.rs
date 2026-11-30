@@ -2565,13 +2565,8 @@ fn test_read_only_for_new_leader() {
     // the follower having to send it again. The local one was dropped.
     assert_eq!(nt.peers[&1].pending_read_count(), 0);
     assert_eq!(nt.peers[&1].read_states.len(), 0);
-    let read_states: Vec<ReadState> = nt
-        .peers
-        .get_mut(&2)
-        .unwrap()
-        .read_states
-        .drain(..)
-        .collect();
+    let read_states: Vec<ReadState> =
+        std::mem::take(&mut nt.peers.get_mut(&2).unwrap().read_states);
     assert_eq!(read_states.len(), 1);
     assert_eq!(read_states[0].index, windex);
     assert_eq!(read_states[0].request_ctx, fctx.as_bytes().to_vec());
