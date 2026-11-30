@@ -52,6 +52,7 @@ struct TsoLease {
     generation: u64,
     pending_campaign: Option<PendingCampaign>,
     transfer: Option<TransferPreparation>,
+    transfer_ticks_left: usize,
     election_ts: u64,
     pending_bound: u64,
     acks: crate::HashSet<u64>,
@@ -1221,13 +1222,23 @@ impl<T: Storage> Raft<T> {
                 has_ready = true;
                 let _ = self.step(m);
             }
-            if self.state == StateRole::Leader && self.lead_transferee.is_some() {
-                self.abort_leader_transfer()
-            }
         }
 
         if self.state != StateRole::Leader {
             return has_ready;
+        }
+
+        if self.lead_transferee.is_some() {
+            let timed_out = match &mut self.r.tso_lease {
+                Some(lease) => {
+                    lease.transfer_ticks_left -= 1;
+                    lease.transfer_ticks_left == 0
+                }
+                None => self.election_elapsed == 0,
+            };
+            if timed_out {
+                self.abort_leader_transfer();
+            }
         }
 
         if self.heartbeat_elapsed >= self.heartbeat_timeout {
@@ -2106,6 +2117,8 @@ impl<T: Storage> Raft<T> {
         if m.reject {
             lease.transfer = Some(TransferPreparation::Allocating(Allocation::RetryOnTick));
         } else {
+            // Once the target accepts, keep the usual limit on draining writes.
+            lease.transfer_ticks_left = lease.transfer_ticks_left.min(self.r.election_timeout);
             // Fix a prefix while proposals remain open. Once matched, drain
             // the remaining tail without chasing a moving last index forever.
             lease.transfer = Some(TransferPreparation::Accepted {
@@ -2169,13 +2182,15 @@ impl<T: Storage> Raft<T> {
             term = self.term,
             lead_transferee = lead_transferee;
         );
-        // Transfer leadership should be finished in one electionTimeout
-        // so reset r.electionElapsed.
-        self.election_elapsed = 0;
         self.lead_transferee = Some(lead_transferee);
         if let Some(lease) = &mut self.r.tso_lease {
             lease.generation += 1;
             lease.transfer = Some(TransferPreparation::Allocating(Allocation::Needed));
+            // Waiting for PD to pass a fresh lease can consume one election timeout.
+            // Give the handoff another interval without postponing quorum checks.
+            lease.transfer_ticks_left = self.r.election_timeout.saturating_mul(2);
+        } else {
+            self.election_elapsed = 0;
         }
         let pr = self.prs.get_mut(from).unwrap();
         if pr.matched == self.r.raft_log.last_index() {

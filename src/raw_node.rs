@@ -733,6 +733,7 @@ impl<T: Storage> RawNode<T> {
     }
 
     /// Advance apply to the passed index.
+    /// Applying an entry can finish a leader transfer and produce a new Ready.
     #[inline]
     pub fn advance_apply_to(&mut self, applied: u64) {
         self.commit_apply(applied);
@@ -971,7 +972,11 @@ mod tso_lease_tests {
         a.propose(vec![], vec![1]).unwrap();
         deliver(&mut a, &mut b, |_| false);
         assert_eq!(a.raft.raft_log.applied, a.raft.raft_log.last_index());
-        a.tick();
+        // The lease can cover the entire first election timeout.
+        for _ in 0..a.raft.election_timeout() {
+            a.tick();
+            deliver(&mut a, &mut b, |_| false);
+        }
         assert_eq!(a.raft.take_campaign_request(), Some(generation));
         a.raft.resume_campaign(generation, 102);
         let ack = deliver(&mut a, &mut b, |m| {
@@ -1015,7 +1020,7 @@ mod tso_lease_tests {
         a.transfer_leader(2);
         let cancelled = a.raft.take_campaign_request().unwrap();
         // Timeout while PD is in flight. A later callback must not revive it.
-        for _ in 0..a.raft.election_timeout() {
+        for _ in 0..2 * a.raft.election_timeout() {
             a.tick();
             deliver(&mut a, &mut b, |_| false);
         }
