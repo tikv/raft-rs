@@ -881,6 +881,10 @@ mod tso_lease_tests {
             lease_bound: bound,
             ..Default::default()
         });
+        open(id, store)
+    }
+
+    fn open(id: u64, store: MemStorage) -> RawNode<MemStorage> {
         let config = Config {
             id,
             applied: 1,
@@ -951,12 +955,21 @@ mod tso_lease_tests {
         panic!("Raft messages did not quiesce");
     }
 
+    fn active_bound(n: &RawNode<MemStorage>) -> u64 {
+        n.raft.tso_read_bound().unwrap().load(Ordering::Acquire)
+    }
+
+    fn allocate(n: &mut RawNode<MemStorage>, ts: u64) -> u64 {
+        let generation = n.raft.take_campaign_request().unwrap();
+        n.raft.resume_campaign(generation, ts);
+        generation
+    }
+
     fn transfer_peers() -> (RawNode<MemStorage>, RawNode<MemStorage>) {
         let mut a = node(1, &[1, 2, 3], 100);
         let mut b = node(2, &[1, 2, 3], 100);
         a.campaign().unwrap();
-        let generation = a.raft.take_campaign_request().unwrap();
-        a.raft.resume_campaign(generation, 101);
+        allocate(&mut a, 101);
         deliver(&mut a, &mut b, |_| false);
         assert_eq!(a.raft.state, StateRole::Leader);
         (a, b)
@@ -966,8 +979,7 @@ mod tso_lease_tests {
     fn tso_transfer_keeps_writing_until_target_is_ready_and_caught_up() {
         let (mut a, mut b) = transfer_peers();
         a.transfer_leader(2);
-        let generation = a.raft.take_campaign_request().unwrap();
-        a.raft.resume_campaign(generation, 101); // PD has not passed the bound.
+        let generation = allocate(&mut a, 101); // PD has not passed the bound.
         assert!(!a.raft.renew_tso_lease(200));
         a.propose(vec![], vec![1]).unwrap();
         deliver(&mut a, &mut b, |_| false);
@@ -978,9 +990,20 @@ mod tso_lease_tests {
             deliver(&mut a, &mut b, |_| false);
         }
         assert_eq!(a.raft.take_campaign_request(), Some(generation));
+        b.raft.inherit_tso_lease_floor(102);
         a.raft.resume_campaign(generation, 102);
+        deliver(&mut a, &mut b, |_| false);
+        // A target with a higher promise rejects both the probe and a final handoff.
+        let mut handoff = message(1, 2, a.raft.term, MessageType::MsgTimeoutNow);
+        handoff.election_ts = 102;
+        b.step(handoff).unwrap();
+        assert_eq!(b.raft.state, StateRole::Follower);
+        assert!(b.raft.take_campaign_request().is_none());
+        a.tick();
+        assert_eq!(a.raft.take_campaign_request(), Some(generation));
+        a.raft.resume_campaign(generation, 103);
         let ack = deliver(&mut a, &mut b, |m| {
-            m.get_msg_type() == MessageType::MsgHeartbeatResponse && m.election_ts == 102
+            m.get_msg_type() == MessageType::MsgHeartbeatResponse && m.election_ts == 103
         })
         .pop()
         .unwrap();
@@ -1011,7 +1034,7 @@ mod tso_lease_tests {
         deliver(&mut a, &mut b, |_| false);
         assert_eq!(b.raft.state, StateRole::Leader);
         assert!(b.raft.raft_log.applied >= index);
-        assert_eq!(b.raft.tso_lease_floor(), 102);
+        assert_eq!(b.raft.tso_lease_floor(), 103);
     }
 
     #[test]
@@ -1038,12 +1061,12 @@ mod tso_lease_tests {
         // Retarget and then reuse the original target in the same term.
         a.transfer_leader(3);
         a.transfer_leader(2);
-        let next = a.raft.take_campaign_request().unwrap();
-        a.raft.resume_campaign(next, 105);
+        allocate(&mut a, 105);
         b.step(probe).unwrap();
         let held = deliver(&mut a, &mut b, |m| {
             m.election_ts == 105 || m.get_msg_type() == MessageType::MsgTimeoutNow
         });
+        assert!(!held.is_empty());
         assert!(held
             .iter()
             .all(|m| m.get_msg_type() == MessageType::MsgHeartbeat));
@@ -1059,32 +1082,10 @@ mod tso_lease_tests {
     }
 
     #[test]
-    fn tso_transfer_rejects_a_timestamp_below_the_targets_bound() {
-        let (mut a, mut b) = transfer_peers();
-        b.raft.inherit_tso_lease_floor(150);
-        a.transfer_leader(2);
-        let generation = a.raft.take_campaign_request().unwrap();
-        a.raft.resume_campaign(generation, 150);
-        deliver(&mut a, &mut b, |_| false);
-        assert_eq!(a.raft.state, StateRole::Leader);
-        let mut handoff = message(1, 2, a.raft.term, MessageType::MsgTimeoutNow);
-        handoff.election_ts = 150;
-        b.step(handoff).unwrap();
-        assert_eq!(b.raft.state, StateRole::Follower);
-        assert!(b.raft.take_campaign_request().is_none());
-        a.tick();
-        assert_eq!(a.raft.take_campaign_request(), Some(generation));
-        a.raft.resume_campaign(generation, 151);
-        deliver(&mut a, &mut b, |_| false);
-        assert_eq!(b.raft.state, StateRole::Leader);
-    }
-
-    #[test]
     fn tso_lost_final_handoff_recovers_via_ordinary_election() {
         let (mut a, mut b) = transfer_peers();
         a.transfer_leader(2);
-        let generation = a.raft.take_campaign_request().unwrap();
-        a.raft.resume_campaign(generation, 102);
+        allocate(&mut a, 102);
         let lost = deliver(&mut a, &mut b, |m| {
             m.get_msg_type() == MessageType::MsgTimeoutNow
         });
@@ -1093,8 +1094,7 @@ mod tso_lease_tests {
         for _ in 0..b.raft.randomized_election_timeout() {
             b.tick();
         }
-        let generation = b.raft.take_campaign_request().unwrap();
-        b.raft.resume_campaign(generation, 103);
+        allocate(&mut b, 103);
         deliver(&mut a, &mut b, |_| false);
         assert_eq!(b.raft.state, StateRole::Leader);
         let term = b.raft.term;
@@ -1108,20 +1108,17 @@ mod tso_lease_tests {
         let mut voter = node(2, &[1, 2], 0);
         n.raft.inherit_tso_lease_floor(120);
         n.campaign().unwrap();
-        let generation = n.raft.take_campaign_request().unwrap();
-        n.raft.resume_campaign(generation, 120);
+        allocate(&mut n, 120);
         assert_eq!(n.raft.state, StateRole::Follower);
         n.tick();
-        let generation = n.raft.take_campaign_request().unwrap();
-        n.raft.resume_campaign(generation, 121);
+        allocate(&mut n, 121);
         let mut grants = deliver(&mut n, &mut voter, |m| {
             m.get_msg_type() == MessageType::MsgRequestVoteResponse
         });
         n.raft.inherit_tso_lease_floor(121);
         n.step(grants.pop().unwrap()).unwrap();
         assert_eq!(n.raft.state, StateRole::Follower);
-        let generation = n.raft.take_campaign_request().unwrap();
-        n.raft.resume_campaign(generation, 122);
+        allocate(&mut n, 122);
         deliver(&mut n, &mut voter, |_| false);
         assert_eq!(n.raft.state, StateRole::Leader);
         // The winning election itself is inherited even before a renewal.
@@ -1132,7 +1129,7 @@ mod tso_lease_tests {
         assert_eq!(n.raft.tso_lease_floor(), 150);
         persist(&mut n);
         assert_eq!(n.store().rl().hard_state().lease_bound, 150);
-        assert_eq!(n.raft.tso_read_bound().unwrap().load(Ordering::Acquire), 0);
+        assert_eq!(active_bound(&n), 0);
     }
 
     #[test]
@@ -1149,7 +1146,7 @@ mod tso_lease_tests {
             let rd = n.ready();
             assert!(rd.must_sync());
             assert_eq!(rd.hs().unwrap().lease_bound, 100);
-            assert_eq!(n.raft.tso_read_bound().unwrap().load(Ordering::Acquire), 0);
+            assert_eq!(active_bound(&n), 0);
         }
     }
 
@@ -1158,8 +1155,7 @@ mod tso_lease_tests {
         let mut n = node(1, &[1], 100);
         n.campaign().unwrap();
         assert_eq!((n.raft.state, n.raft.vote), (StateRole::Follower, 0));
-        let generation = n.raft.take_campaign_request().unwrap();
-        n.raft.resume_campaign(generation, 101);
+        allocate(&mut n, 101);
         assert_eq!(n.raft.state, StateRole::Leader);
         assert!(n.raft.renew_tso_lease(150));
         let active = n.raft.tso_read_bound().unwrap();
@@ -1173,8 +1169,7 @@ mod tso_lease_tests {
         let mut leader = node(1, &[1, 2, 3], 0);
         let mut voter = node(2, &[1, 2, 3], 0);
         leader.campaign().unwrap();
-        let generation = leader.raft.take_campaign_request().unwrap();
-        leader.raft.resume_campaign(generation, 20);
+        allocate(&mut leader, 20);
         for kind in [MessageType::MsgRequestPreVote, MessageType::MsgRequestVote] {
             let request = persist(&mut leader)
                 .into_iter()
@@ -1224,27 +1219,9 @@ mod tso_lease_tests {
         assert_eq!(active.load(Ordering::Acquire), 0);
         assert!(!leader.raft.renew_tso_lease(200));
 
-        let cfg = Config {
-            id: 2,
-            applied: 1,
-            enable_tso_lease: true,
-            ..Default::default()
-        };
-        let mut restarted = RawNode::new(
-            &cfg,
-            voter.store().clone(),
-            &slog::Logger::root(slog::Discard, slog::o!()),
-        )
-        .unwrap();
+        let mut restarted = open(2, voter.store().clone());
         assert_eq!(restarted.raft.hard_state().lease_bound, 100);
-        assert_eq!(
-            restarted
-                .raft
-                .tso_read_bound()
-                .unwrap()
-                .load(Ordering::Acquire),
-            0
-        );
+        assert_eq!(active_bound(&restarted), 0);
         for (ts, reject) in [(0, true), (100, true), (101, false)] {
             let mut vote = message(3, 2, 3, MessageType::MsgRequestVote);
             vote.election_ts = ts;

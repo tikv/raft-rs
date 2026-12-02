@@ -50,8 +50,7 @@ use crate::{confchange, Progress, ProgressState, ProgressTracker};
 struct TsoLease {
     // Never reuse a generation, even if two campaigns target the same term.
     generation: u64,
-    pending_campaign: Option<PendingCampaign>,
-    transfer: Option<TransferPreparation>,
+    preparation: Preparation,
     transfer_ticks_left: usize,
     election_ts: u64,
     pending_bound: u64,
@@ -59,39 +58,30 @@ struct TsoLease {
     active: Arc<AtomicU64>,
 }
 
-struct PendingCampaign {
-    kind: &'static [u8],
-    allocation: Allocation,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Allocation {
-    Needed,
-    InFlight,
-    RetryOnTick,
-}
-
-// The old leader accepts writes while preparing the timestamp and catching up. Only the final
-// TimeoutNow authorizes the transferee to campaign.
-#[derive(Clone, Copy)]
-enum TransferPreparation {
-    Allocating(Allocation),
+// Elections and leader transfers both allocate one PD timestamp. Only a
+// transfer proceeds to check the target and drain the remaining log.
+#[derive(Clone, Copy, Default)]
+enum Preparation {
+    #[default]
+    Idle,
+    NeedTimestamp(&'static [u8]),
+    AwaitTimestamp(&'static [u8]),
+    RetryOnTick(&'static [u8]),
     Checking(u64),
-    Accepted { ts: u64, catch_up_index: u64 },
+    Accepted {
+        ts: u64,
+        catch_up_index: u64,
+    },
 }
 
 impl TsoLease {
-    fn allocation(&mut self) -> Option<&mut Allocation> {
-        match &mut self.transfer {
-            Some(TransferPreparation::Allocating(a)) => Some(a),
-            Some(_) => None,
-            None => self.pending_campaign.as_mut().map(|p| &mut p.allocation),
-        }
+    fn request_timestamp(&mut self, kind: &'static [u8]) {
+        self.generation += 1;
+        self.preparation = Preparation::NeedTimestamp(kind);
     }
 
     fn invalidate(&mut self) {
-        self.pending_campaign = None;
-        self.transfer = None;
+        self.preparation = Preparation::Idle;
         self.election_ts = 0;
         self.pending_bound = 0;
         self.acks.clear();
@@ -939,7 +929,7 @@ impl<T: Storage> RaftCore<T> {
         if let Some(lease) = &self.tso_lease {
             m.lease_bound = lease.pending_bound;
             if self.lead_transferee == Some(to) {
-                if let Some(TransferPreparation::Checking(ts)) = lease.transfer {
+                if let Preparation::Checking(ts) = lease.preparation {
                     m.election_ts = ts;
                 }
             }
@@ -1200,9 +1190,9 @@ impl<T: Storage> Raft<T> {
     }
 
     fn retry_election_allocation(&mut self) {
-        if let Some(a) = self.r.tso_lease.as_mut().and_then(|l| l.allocation()) {
-            if *a == Allocation::RetryOnTick {
-                *a = Allocation::Needed;
+        if let Some(lease) = &mut self.r.tso_lease {
+            if let Preparation::RetryOnTick(kind) = lease.preparation {
+                lease.preparation = Preparation::NeedTimestamp(kind);
             }
         }
     }
@@ -1397,12 +1387,8 @@ impl<T: Storage> Raft<T> {
             if campaign_type == CAMPAIGN_TRANSFER {
                 return;
             }
-            if lease.pending_campaign.is_none() {
-                lease.generation += 1;
-                lease.pending_campaign = Some(PendingCampaign {
-                    kind: campaign_type,
-                    allocation: Allocation::Needed,
-                });
+            if matches!(lease.preparation, Preparation::Idle) {
+                lease.request_timestamp(campaign_type);
             }
             return;
         }
@@ -1412,11 +1398,10 @@ impl<T: Storage> Raft<T> {
     /// Dispatch one PD allocation for an election or a leader preparing a transfer.
     pub fn take_campaign_request(&mut self) -> Option<u64> {
         let lease = self.r.tso_lease.as_mut()?;
-        let allocation = lease.allocation()?;
-        if *allocation != Allocation::Needed {
+        let Preparation::NeedTimestamp(kind) = lease.preparation else {
             return None;
-        }
-        *allocation = Allocation::InFlight;
+        };
+        lease.preparation = Preparation::AwaitTimestamp(kind);
         Some(lease.generation)
     }
 
@@ -1429,32 +1414,25 @@ impl<T: Storage> Raft<T> {
         if lease.generation != generation {
             return;
         }
-        let Some(allocation) = lease.allocation() else {
+        let Preparation::AwaitTimestamp(kind) = lease.preparation else {
             return;
         };
-        if *allocation != Allocation::InFlight {
-            return;
-        }
         if election_ts <= self.r.lease_bound {
-            *allocation = Allocation::RetryOnTick;
+            lease.preparation = Preparation::RetryOnTick(kind);
             return;
         }
-        if lease.transfer.is_some() {
-            lease.transfer = Some(TransferPreparation::Checking(election_ts));
+        if kind == CAMPAIGN_TRANSFER {
+            lease.preparation = Preparation::Checking(election_ts);
             let target = self.r.lead_transferee.unwrap();
             self.r
                 .send_heartbeat(target, self.prs.get(target).unwrap(), None, &mut self.msgs);
             return;
         }
-        let kind = lease.pending_campaign.take().unwrap().kind;
-        if !self.promotable {
-            return;
-        }
+        lease.preparation = Preparation::Idle;
         // Entries may have committed while the allocation was in flight.
-        if self.has_unapplied_campaign_conf() {
-            return;
+        if self.promotable && !self.has_unapplied_campaign_conf() {
+            self.start_campaign(kind, election_ts);
         }
-        self.start_campaign(kind, election_ts);
     }
 
     fn start_campaign(&mut self, campaign_type: &'static [u8], election_ts: u64) {
@@ -1661,12 +1639,14 @@ impl<T: Storage> Raft<T> {
         #[cfg(feature = "failpoints")]
         fail_point!("before_step");
 
-        if matches!(
-            m.get_msg_type(),
-            MessageType::MsgHeartbeat | MessageType::MsgAppend | MessageType::MsgSnapshot
-        ) {
+        if self.lead_transferee.is_none()
+            && matches!(
+                m.get_msg_type(),
+                MessageType::MsgHeartbeat | MessageType::MsgAppend | MessageType::MsgSnapshot
+            )
+        {
             if let Some(lease) = &mut self.r.tso_lease {
-                lease.pending_campaign = None;
+                lease.preparation = Preparation::Idle;
             }
         }
         match m.get_msg_type() {
@@ -2110,21 +2090,20 @@ impl<T: Storage> Raft<T> {
         let Some(lease) = &mut self.r.tso_lease else {
             return;
         };
-        if !matches!(lease.transfer, Some(TransferPreparation::Checking(ts)) if ts == m.election_ts)
-        {
+        if !matches!(lease.preparation, Preparation::Checking(ts) if ts == m.election_ts) {
             return;
         }
         if m.reject {
-            lease.transfer = Some(TransferPreparation::Allocating(Allocation::RetryOnTick));
+            lease.preparation = Preparation::RetryOnTick(CAMPAIGN_TRANSFER);
         } else {
             // Once the target accepts, keep the usual limit on draining writes.
             lease.transfer_ticks_left = lease.transfer_ticks_left.min(self.r.election_timeout);
             // Fix a prefix while proposals remain open. Once matched, drain
             // the remaining tail without chasing a moving last index forever.
-            lease.transfer = Some(TransferPreparation::Accepted {
+            lease.preparation = Preparation::Accepted {
                 ts: m.election_ts,
                 catch_up_index: self.r.raft_log.last_index(),
-            });
+            };
             self.send_timeout_now(m.from);
         }
     }
@@ -2184,8 +2163,7 @@ impl<T: Storage> Raft<T> {
         );
         self.lead_transferee = Some(lead_transferee);
         if let Some(lease) = &mut self.r.tso_lease {
-            lease.generation += 1;
-            lease.transfer = Some(TransferPreparation::Allocating(Allocation::Needed));
+            lease.request_timestamp(CAMPAIGN_TRANSFER);
             // Waiting for PD to pass a fresh lease can consume one election timeout.
             // Give the handoff another interval without postponing quorum checks.
             lease.transfer_ticks_left = self.r.election_timeout.saturating_mul(2);
@@ -3171,12 +3149,12 @@ impl<T: Storage> Raft<T> {
             // Discard outstanding votes and restart as an ordinary election.
             self.become_follower(self.term, INVALID_ID);
             self.hup(None);
-        } else if matches!(lease.transfer,
-            Some(TransferPreparation::Checking(ts) | TransferPreparation::Accepted { ts, .. })
+        } else if matches!(lease.preparation,
+            Preparation::Checking(ts) | Preparation::Accepted { ts, .. }
                 if ts <= floor)
         {
             // Reopen proposals while the leader obtains a usable handoff timestamp.
-            lease.transfer = Some(TransferPreparation::Allocating(Allocation::Needed));
+            lease.preparation = Preparation::NeedTimestamp(CAMPAIGN_TRANSFER);
         }
     }
 
@@ -3243,7 +3221,7 @@ impl<T: Storage> Raft<T> {
     pub fn send_timeout_now(&mut self, to: u64) {
         let mut msg = new_message(to, MessageType::MsgTimeoutNow, None);
         if let Some(lease) = &self.r.tso_lease {
-            let Some(TransferPreparation::Accepted { ts, .. }) = lease.transfer else {
+            let Preparation::Accepted { ts, .. } = lease.preparation else {
                 return;
             };
             if self.lead_transferee != Some(to)
@@ -3273,15 +3251,16 @@ impl<T: Storage> Raft<T> {
         let Some(lease) = &self.r.tso_lease else {
             return true;
         };
-        matches!(lease.transfer, Some(TransferPreparation::Accepted { catch_up_index, .. })
+        matches!(lease.preparation, Preparation::Accepted { catch_up_index, .. }
             if self.prs.get(to).is_some_and(|pr| pr.matched >= catch_up_index))
     }
 
     /// Stops the transfer of a leader.
     pub fn abort_leader_transfer(&mut self) {
-        self.lead_transferee = None;
-        if let Some(lease) = &mut self.r.tso_lease {
-            lease.transfer = None;
+        if self.lead_transferee.take().is_some() {
+            if let Some(lease) = &mut self.r.tso_lease {
+                lease.preparation = Preparation::Idle;
+            }
         }
     }
 
