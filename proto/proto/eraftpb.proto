@@ -39,6 +39,8 @@ message SnapshotMetadata {
     uint64 index = 2;
     // The term of the applied index.
     uint64 term = 3;
+    // The sending replica's accepted floor when dispatching this snapshot.
+    uint64 lease_bound = 4;
 }
 
 message Snapshot {
@@ -95,11 +97,18 @@ message Message {
     // compatible change, but it makes minimal impact that only new priority
     // is not recognized by the old nodes during rolling update.
     int64 priority = 16;
+    // A monotonically increasing renewal ID, echoed only by a durable voter.
+    uint64 lease_bound = 17;
+    // PD allocation for a vote or pre-vote. During a planned handoff, the
+    // leader probes the target with this allocation on a heartbeat. Only
+    // TimeoutNow from that leader authorizes a campaign with the echoed value.
+    uint64 election_ts = 18;
 }
 
 message HardState {
     uint64 term = 1;
     uint64 vote = 2;
+    uint64 lease_bound = 4;
     uint64 commit = 3;
 }
 
