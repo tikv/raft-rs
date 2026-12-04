@@ -17,11 +17,12 @@ default = ["protobuf-codec"]
 protobuf-codec = ["protobuf-build/protobuf-codec", "bytes", "protobuf/bytes"]
 prost-codec = ["protobuf-build/prost-codec", "prost", "lazy_static"]
 
-[build-dependencies]
-protobuf-build = { version = "0.15.1", default-features = false }
+[build-dependencies.protobuf-build]
+version = "0.16"
+default-features = false
 
 [dependencies]
 bytes = { version = "1", optional = true }
 lazy_static = { version = "1", optional = true }
-prost = { version = "0.11", optional = true }
+prost = { version = "0.14", optional = true }
 protobuf = { version = "2", optional = true }
