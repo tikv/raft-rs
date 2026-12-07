@@ -13,4 +13,4 @@ publish = false
 raft = { path = "../../..", default-features = false, features = ["prost-codec"] }
 
 [build-dependencies]
-protobuf-build = { version = "0.16.1", git = "https://github.com/tikv/protobuf-build", rev = "9206e8857f9f73276c411b303f2d661779c36236", default-features = false, features = ["grpcio-prost-codec"] }
+protobuf-build = { version = "0.16.1", default-features = false, features = ["grpcio-prost-codec"] }

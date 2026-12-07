@@ -19,8 +19,6 @@ prost-codec = ["protobuf-build/prost-codec", "prost", "lazy_static"]
 
 [build-dependencies.protobuf-build]
 version = "0.16.1"
-git = "https://github.com/tikv/protobuf-build"
-rev = "9206e8857f9f73276c411b303f2d661779c36236"
 default-features = false
 
 [dependencies]
