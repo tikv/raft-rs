@@ -18,7 +18,9 @@ protobuf-codec = ["protobuf-build/protobuf-codec", "bytes", "protobuf/bytes"]
 prost-codec = ["protobuf-build/prost-codec", "prost", "lazy_static"]
 
 [build-dependencies.protobuf-build]
-version = "0.16"
+version = "0.16.1"
+git = "https://github.com/nolouch/protobuf-build"
+rev = "93e9553c2ee3a4bc242d4aaf7e90b56de688be1f"
 default-features = false
 
 [dependencies]

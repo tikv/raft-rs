@@ -10,6 +10,11 @@ fn main() {
         .includes(&[format!("{base}/include"), format!("{base}/proto")])
         .include_google_protos();
     #[cfg(feature = "prost-codec")]
-    builder.wrapper_options(protobuf_build::GenOpt::all() - protobuf_build::GenOpt::MESSAGE);
+    builder
+        .wrapper_options(protobuf_build::GenOpt::all() - protobuf_build::GenOpt::MESSAGE)
+        // Cargo merges features, so another crate in the build may enable
+        // `protobuf-build/grpcio-prost-codec`. Opt out of its Prost 0.11
+        // generator so that this crate always gets code for Prost 0.14.
+        .grpcio_prost_generator(false);
     builder.generate()
 }

@@ -1,0 +1,16 @@
+# A downstream crate that uses raft with prost-codec and also enables
+# protobuf-build/grpcio-prost-codec. Cargo merges the protobuf-build features,
+# so raft-proto must still generate code for Prost 0.14.
+[package]
+name = "grpcio-prost-downstream"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+raft = { path = "../../..", default-features = false, features = ["prost-codec"] }
+
+[build-dependencies]
+protobuf-build = { version = "0.16.1", git = "https://github.com/nolouch/protobuf-build", rev = "93e9553c2ee3a4bc242d4aaf7e90b56de688be1f", default-features = false, features = ["grpcio-prost-codec"] }
