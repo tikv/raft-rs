@@ -54,4 +54,6 @@ jobs:
     # Only package harness has failpoints tests.
     - run: cargo test --tests --features failpoints --package harness -- --nocapture
     # TODO: There is a bug in protobuf-build that cached size is not supported yet, so do not test harness.
-    - run: cargo test --no-default-features --features prost-codec -- --nocapture
+    - run: cargo test -p raft -p raft-proto --no-default-features --features prost-codec -- --nocapture
+    # A downstream crate that enables protobuf-build/grpcio-prost-codec must not change how raft-proto is generated.
+    - run: cargo test --manifest-path proto/tests/grpcio-prost-downstream/Cargo.toml -- --nocapture
