@@ -67,6 +67,13 @@ pub struct Config {
     /// rejoins the cluster.
     pub pre_vote: bool,
 
+    /// Obtain a TSO before campaigning and persist accepted read bounds.
+    /// All voters must enable this mode together and use `ReadOnlyOption::Safe`.
+    /// The application must drive TSO allocation through
+    /// [`Raft::take_campaign_request`](crate::Raft::take_campaign_request) and
+    /// [`Raft::resume_campaign`](crate::Raft::resume_campaign).
+    pub enable_tso_lease: bool,
+
     /// The range of election timeout. In some cases, we hope some nodes has less possibility
     /// to become leader. This configuration ensures that the randomized election_timeout
     /// will always be suit in [min_election_tick, max_election_tick).
@@ -129,6 +136,7 @@ impl Default for Config {
             max_inflight_msgs: 256,
             check_quorum: false,
             pre_vote: false,
+            enable_tso_lease: false,
             min_election_tick: 0,
             max_election_tick: 0,
             read_only_option: ReadOnlyOption::Safe,
@@ -209,6 +217,12 @@ impl Config {
         if self.max_inflight_msgs == 0 {
             return Err(Error::ConfigInvalid(
                 "max inflight messages must be greater than 0".to_owned(),
+            ));
+        }
+
+        if self.enable_tso_lease && self.read_only_option != ReadOnlyOption::Safe {
+            return Err(Error::ConfigInvalid(
+                "TSO leases require safe ReadIndex for reads outside the bound".into(),
             ));
         }
 
