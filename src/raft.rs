@@ -2226,6 +2226,15 @@ impl<T: Storage> Raft<T> {
                 return Ok(());
             }
             MessageType::MsgReadIndex => {
+                if m.entries.is_empty() {
+                    error!(
+                        self.logger,
+                        "invalid format of MsgReadIndex from {}",
+                        m.from;
+                        "entries count" => m.entries.len(),
+                    );
+                    return Ok(());
+                }
                 if !self.commit_to_current_term() {
                     // A read index can't be served before this leader has
                     // committed a log entry in its term.
