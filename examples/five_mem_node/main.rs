@@ -71,7 +71,7 @@ fn main() {
                 match node.my_mailbox.try_recv() {
                     Ok(msg) => node.step(msg, &logger),
                     Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return,
+                    Err(TryRecvError::Disconnected) => return node.my_mailbox,
                 }
             }
 
@@ -107,7 +107,7 @@ fn main() {
 
             // Check control signals from the main thread.
             if check_signals(&rx_stop_clone) {
-                return;
+                return node.my_mailbox;
             };
         });
         handles.push(handle);
@@ -138,9 +138,10 @@ fn main() {
         tx_stop.send(Signal::Terminate).unwrap();
     }
 
-    // Wait for the thread to finish
+    // Keep receivers open until all peers have finished sending their final messages.
+    let mut mailboxes = Vec::new();
     for th in handles {
-        th.join().unwrap();
+        mailboxes.push(th.join().unwrap());
     }
 }
 
