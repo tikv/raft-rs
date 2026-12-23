@@ -2725,7 +2725,11 @@ impl<T: Storage> Raft<T> {
     /// Recovers the state machine from a snapshot. It restores the log and the
     /// configuration of state machine.
     pub fn restore(&mut self, snap: Snapshot) -> bool {
-        if snap.get_metadata().index < self.raft_log.committed {
+        // A requested snapshot skips the matching-log shortcut below and replaces the log, so one
+        // older than the request would discard entries this node has already acknowledged.
+        if snap.get_metadata().index
+            < cmp::max(self.raft_log.committed, self.pending_request_snapshot)
+        {
             return false;
         }
         if self.state != StateRole::Follower {
