@@ -1230,11 +1230,16 @@ impl<T: Storage> Raft<T> {
     /// Converts this node to a follower.
     pub fn become_follower(&mut self, term: u64, leader_id: u64) {
         let pending_request_snapshot = self.pending_request_snapshot;
+        let term_unchanged = self.term == term;
         self.reset(term);
         self.leader_id = leader_id;
         let from_role = self.state;
         self.state = StateRole::Follower;
-        self.pending_request_snapshot = pending_request_snapshot;
+        // A new leader may need this node to replicate before it can commit anything, and so
+        // before it can produce the snapshot. The application can request again.
+        if term_unchanged {
+            self.pending_request_snapshot = pending_request_snapshot;
+        }
         // TODO: In theory, it's better to let the user control this after
         // leadership changes, but because the user only know this info after
         // calling `ready()` but the committed entries is fetched within `ready()`,
@@ -1890,6 +1895,25 @@ impl<T: Storage> Raft<T> {
                     pr.become_probe();
                 }
                 self.send_append(m.from);
+            }
+            // The follower stops accepting entries until a snapshot at `request_snapshot`
+            // arrives, which may not be possible before that entry is committed. Matching
+            // terms prove that it holds the log up to its last index, so count it.
+            if m.request_snapshot != INVALID_INDEX
+                && m.log_term > 0
+                && self
+                    .raft_log
+                    .term(m.reject_hint)
+                    .is_ok_and(|t| t == m.log_term)
+            {
+                let updated = self
+                    .prs
+                    .get_mut(m.from)
+                    .unwrap()
+                    .maybe_update(m.reject_hint);
+                if updated && self.maybe_commit() && self.should_bcast_commit() {
+                    self.bcast_append();
+                }
             }
             return;
         }
