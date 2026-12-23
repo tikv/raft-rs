@@ -4912,6 +4912,58 @@ fn test_batch_msg_append() {
     assert_eq!(raft.msgs.len(), 3);
 }
 
+// Tests that entries are only batched into a pending empty MsgAppend if they directly
+// follow its index.
+#[test]
+fn test_batch_msg_append_empty_message() {
+    let l = default_logger();
+    // (whether node 2 rejects, expected (index, entry indexes) of the messages to node 2)
+    let tests = vec![
+        // The next entry is merged into the pending empty message.
+        (false, vec![(2, vec![3])]),
+        // The rejection makes the leader resend entry 2, which must not be merged into
+        // the pending empty message at index 2.
+        (true, vec![(2, vec![]), (1, vec![2])]),
+    ];
+    for (i, (reject, wmsgs)) in tests.into_iter().enumerate() {
+        let storage = new_storage();
+        let mut raft = new_test_raft(1, vec![1, 2, 3], 10, 1, storage.clone(), &l);
+        raft.become_candidate();
+        raft.become_leader();
+        raft.set_batch_append(true);
+        commit_noop_entry(&mut raft, &storage);
+
+        // Replicate entry 2 and commit it with the response of node 3, so that a
+        // commit-only MsgAppend at index 2 is pending for node 2.
+        let prop_msg = new_message(1, 1, MessageType::MsgPropose, 1);
+        raft.step(prop_msg.clone()).unwrap();
+        raft.persist();
+        raft.read_messages();
+        let mut resp = new_message(3, 1, MessageType::MsgAppendResponse, 0);
+        resp.index = 2;
+        raft.step(resp).unwrap();
+        assert_eq!(raft.raft_log.committed, 2, "#{}", i);
+
+        if reject {
+            let mut reject_msg = new_message(2, 1, MessageType::MsgAppendResponse, 0);
+            reject_msg.reject = true;
+            reject_msg.index = 2;
+            reject_msg.reject_hint = 1;
+            raft.step(reject_msg).unwrap();
+        } else {
+            raft.step(prop_msg).unwrap();
+        }
+
+        let msgs: Vec<(u64, Vec<u64>)> = raft
+            .read_messages()
+            .iter()
+            .filter(|m| m.to == 2)
+            .map(|m| (m.index, m.entries.iter().map(|e| e.index).collect()))
+            .collect();
+        assert_eq!(msgs, wmsgs, "#{}", i);
+    }
+}
+
 /// Tests if unapplied conf change is checked before campaign.
 #[test]
 fn test_conf_change_check_before_campaign() {
