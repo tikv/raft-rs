@@ -5424,6 +5424,74 @@ fn test_request_snapshot_unavailable() {
     );
 }
 
+// Test that a delayed snapshot from an earlier request can not discard entries that the peer has
+// acknowledged since.
+#[test]
+fn test_request_snapshot_ignore_stale_snapshot() {
+    let (mut nt, _) = prepare_request_snapshot();
+    nt.isolate(3);
+
+    // Peer 2 requests a snapshot, which is delayed in the network.
+    nt.peers.get_mut(&2).unwrap().request_snapshot().unwrap();
+    let req_snap = nt.peers.get_mut(&2).unwrap().msgs.pop().unwrap();
+    nt.peers.get_mut(&1).unwrap().step(req_snap).unwrap();
+    let stale_snap = nt.peers.get_mut(&1).unwrap().msgs.pop().unwrap();
+    assert_eq!(stale_snap.get_msg_type(), MessageType::MsgSnapshot);
+    assert_eq!(stale_snap.get_snapshot().get_metadata().index, 15);
+
+    // Peer 2 restarts and forgets the request, and the leader learns that the snapshot failed.
+    nt.peers.get_mut(&2).unwrap().pending_request_snapshot = INVALID_INDEX;
+    let mut report_fail = new_message(2, 1, MessageType::MsgSnapStatus, 0);
+    report_fail.reject = true;
+    nt.send(vec![report_fail]);
+    nt.send(vec![new_message(
+        2,
+        1,
+        MessageType::MsgHeartbeatResponse,
+        0,
+    )]);
+
+    // The leader commits a new entry with the acknowledgement of peer 2, which does not know yet
+    // that the entry is committed.
+    let leader = nt.peers.get_mut(&1).unwrap();
+    leader
+        .step(new_message(1, 1, MessageType::MsgPropose, 1))
+        .unwrap();
+    leader.persist();
+    let mut msgs = leader.read_messages();
+    msgs.retain(|m| m.to == 2);
+    for m in msgs {
+        nt.peers.get_mut(&2).unwrap().step(m).unwrap();
+    }
+    nt.peers.get_mut(&2).unwrap().persist();
+    for m in nt.peers.get_mut(&2).unwrap().read_messages() {
+        nt.peers.get_mut(&1).unwrap().step(m).unwrap();
+    }
+    assert_eq!(nt.peers[&1].raft_log.committed, 16);
+    assert_eq!(nt.peers[&2].raft_log.committed, 15);
+    let committed = nt.peers[&1]
+        .raft_log
+        .entries(16, None, GetEntriesContext::empty(false))
+        .unwrap();
+
+    // Peer 2 requests again, and then the delayed snapshot arrives.
+    nt.peers.get_mut(&2).unwrap().request_snapshot().unwrap();
+    nt.peers.get_mut(&2).unwrap().step(stale_snap).unwrap();
+    assert_eq!(nt.peers[&2].raft_log.last_index(), 16);
+
+    // The entry survives the loss of the leader.
+    nt.recover();
+    nt.isolate(1);
+    nt.send(vec![new_message(2, 2, MessageType::MsgHup, 0)]);
+    assert_eq!(nt.peers[&2].state, StateRole::Leader);
+    assert_eq!(nt.peers[&3].raft_log.committed, 17);
+    let ents = nt.peers[&3]
+        .raft_log
+        .entries(16, None, GetEntriesContext::empty(false))
+        .unwrap();
+    assert_eq!(ents[0], committed[0]);
+}
+
 // Test if request snapshot can make progress when matched is advanced.
 #[test]
 fn test_request_snapshot_matched_change() {
