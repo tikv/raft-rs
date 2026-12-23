@@ -754,6 +754,7 @@ impl<T: Storage> RawNode<T> {
     /// Request a snapshot from a leader.
     /// The snapshot's index must be greater or equal to the request_index (last_index) or
     /// the leader's term must be greater than the request term (last_index's term).
+    /// The request is dropped if the term changes, in which case it can be made again.
     pub fn request_snapshot(&mut self) -> Result<()> {
         self.raft.request_snapshot()
     }
