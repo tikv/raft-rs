@@ -5554,6 +5554,53 @@ fn test_request_snapshot_after_term_change() {
     );
 }
 
+// Appends a new entry to all peers and loses their acknowledgements, so that it is not committed.
+fn append_without_response(nt: &mut Network) {
+    nt.ignore(MessageType::MsgAppendResponse);
+    nt.send(vec![new_message(1, 1, MessageType::MsgPropose, 1)]);
+    nt.recover();
+    for id in 1..=3 {
+        assert_eq!(nt.peers[&id].raft_log.last_index(), 16);
+        assert_eq!(nt.peers[&id].raft_log.committed, 15);
+    }
+}
+
+// Test if the leader can commit an entry when the peer it needs for the quorum has requested a
+// snapshot at that entry. The snapshot is unavailable until the entry is committed and applied.
+#[test]
+fn test_request_snapshot_at_uncommitted_index() {
+    let (mut nt, _) = prepare_request_snapshot();
+    append_without_response(&mut nt);
+    nt.isolate(3);
+
+    nt.peers.get_mut(&2).unwrap().request_snapshot().unwrap();
+    let req_snap = nt.peers.get_mut(&2).unwrap().msgs.pop().unwrap();
+    assert_eq!(req_snap.request_snapshot, 16);
+
+    nt.peers[&1].store().wl().trigger_snap_unavailable();
+    nt.peers.get_mut(&1).unwrap().step(req_snap).unwrap();
+    assert_eq!(nt.peers[&1].raft_log.committed, 16);
+}
+
+// Test if a new leader can commit when the peer it needs for the quorum has requested a snapshot
+// from the previous leader. The new leader can only commit entries of its own term, which the peer
+// refuses while the request is pending.
+#[test]
+fn test_request_snapshot_leader_change() {
+    let (mut nt, _) = prepare_request_snapshot();
+    append_without_response(&mut nt);
+    nt.isolate(1);
+
+    nt.peers.get_mut(&2).unwrap().request_snapshot().unwrap();
+    nt.peers.get_mut(&2).unwrap().read_messages();
+
+    nt.peers[&3].store().wl().trigger_snap_unavailable();
+    nt.send(vec![new_message(3, 3, MessageType::MsgHup, 0)]);
+    assert_eq!(nt.peers[&3].state, StateRole::Leader);
+    assert_eq!(nt.peers[&2].pending_request_snapshot, INVALID_INDEX);
+    assert_eq!(nt.peers[&3].raft_log.committed, 17);
+}
+
 /// Tests group commit.
 ///
 /// 1. Logs should be replicated to at least different groups before committed;
