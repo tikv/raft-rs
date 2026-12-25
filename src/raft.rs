@@ -1635,9 +1635,15 @@ impl<T: Storage> Raft<T> {
         // `maybe_first_index`. Note that snapshot updates configuration
         // already, so as long as pending entries don't contain conf change
         // it's safe to start campaign.
+        //
+        // Otherwise start at the applied index, but not below the first index:
+        // a snapshot that is persisted but not yet applied has compacted the
+        // entries in between, and its configuration is in effect already. A scan
+        // below `first_index` asks the store for compacted entries, which is an
+        // error rather than "no conf changes".
         let low = match self.raft_log.unstable.maybe_first_index() {
             Some(idx) => idx,
-            None => self.raft_log.applied + 1,
+            None => cmp::max(self.raft_log.applied + 1, self.raft_log.first_index()),
         };
         let high = self.raft_log.committed + 1;
         let ctx = GetEntriesContext(GetEntriesFor::TransferLeader);
