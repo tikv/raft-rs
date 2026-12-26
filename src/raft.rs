@@ -1628,6 +1628,21 @@ impl<T: Storage> Raft<T> {
             return;
         }
 
+        // A node that has no progress of its own cannot win, so it must not
+        // campaign either: the remaining voters would grant it the vote when its
+        // log is up to date, and `become_leader` would panic on the missing
+        // progress. This is the condition `become_leader` unwraps. A node that
+        // applied its own removal has no progress; a learner does, so it can
+        // still campaign when asked (TiKV's unsafe recovery relies on that).
+        if self.prs().get(self.id).is_none() {
+            warn!(
+                self.logger,
+                "cannot campaign because the node is not in the configuration";
+                "raft_id" => self.id,
+            );
+            return;
+        }
+
         // Scan all unapplied committed entries to find a config change.
         // Paginate the scan, to avoid a potentially unlimited memory spike.
         //
@@ -1635,9 +1650,15 @@ impl<T: Storage> Raft<T> {
         // `maybe_first_index`. Note that snapshot updates configuration
         // already, so as long as pending entries don't contain conf change
         // it's safe to start campaign.
+        //
+        // Otherwise start at the applied index, but not below the first index:
+        // a snapshot that is persisted but not yet applied has compacted the
+        // entries in between, and its configuration is in effect already. A scan
+        // below `first_index` asks the store for compacted entries, which is an
+        // error rather than "no conf changes".
         let low = match self.raft_log.unstable.maybe_first_index() {
             Some(idx) => idx,
-            None => self.raft_log.applied + 1,
+            None => cmp::max(self.raft_log.applied + 1, self.raft_log.first_index()),
         };
         let high = self.raft_log.committed + 1;
         let ctx = GetEntriesContext(GetEntriesFor::TransferLeader);
