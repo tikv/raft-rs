@@ -1628,6 +1628,21 @@ impl<T: Storage> Raft<T> {
             return;
         }
 
+        // A node that has no progress of its own cannot win, so it must not
+        // campaign either: the remaining voters would grant it the vote when its
+        // log is up to date, and `become_leader` would panic on the missing
+        // progress. This is the condition `become_leader` unwraps. A node that
+        // applied its own removal has no progress; a learner does, so it can
+        // still campaign when asked (TiKV's unsafe recovery relies on that).
+        if self.prs().get(self.id).is_none() {
+            warn!(
+                self.logger,
+                "cannot campaign because the node is not in the configuration";
+                "raft_id" => self.id,
+            );
+            return;
+        }
+
         // Scan all unapplied committed entries to find a config change.
         // Paginate the scan, to avoid a potentially unlimited memory spike.
         //
